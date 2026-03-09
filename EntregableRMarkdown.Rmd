@@ -1,0 +1,564 @@
+---
+title: "Modelización del consumo energético en equipos HVAC de material rodante"
+author: "Juan Andres Torres Negreira"
+output: html_document
+date: "2025-10-28"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Descripción del proyecto
+
+Este trabajo modela la energía consumida por el sistema de auxiliares AC de una unidad de tren en función de los tiempos de funcionamiento de los componentes HVAC (calefacción, ventilación y aire acondicionado).
+
+**Objetivo:** construir un modelo predictivo del consumo [kWh] a partir de los tiempos de activación [s] de los distintos componentes, utilizando un mes de datos de operación real (septiembre 2019) agregados por evento operativo.
+
+**Estructura del análisis:**
+
+1.  Carga y filtrado de datos
+2.  Análisis comparativo del consumo por tipo de evento (*interstation* vs *stop*)
+3.  Modelo de regresión lineal (primera quincena como entrenamiento)
+4.  Revisión y diagnóstico del modelo
+5.  Validación con la segunda quincena
+6.  Comparativa con Random Forest
+
+**Datos:** el fichero `Entregable1.RData` contiene un dataframe con las siguientes variables:
+
+| Variable | Descripción | Unidad |
+|----|----|----|
+| `eaux_train_ac` | Energía consumida por la rama AC | kWh |
+| `event` | Tipo de evento (*interstation* / *stop*) | — |
+| `event_duration` | Duración del evento | s |
+| `suma_ton_compresores` | Tiempo ON de los compresores del tren | s |
+| `suma_hvac_ton_compresores` | Tiempo ON de los compresores HVAC sala | s |
+| `suma_hvac_ton_heater` | Tiempo ON de los calefactores HVAC sala | s |
+| `suma_ton_comp_cab` | Tiempo ON de los compresores HVAC cabina | s |
+| `suma_ton_heater_cab` | Tiempo ON de los calefactores HVAC cabina | s |
+
+> **Nota:** los datos no se incluyen en el repositorio. El notebook está compartido únicamente como referencia del análisis realizado.
+
+## Parte 1: Cargar los datos
+
+```{r librerias, warning=FALSE, message=FALSE}
+
+library(dplyr)
+library(nortest)
+library(ggplot2)
+library(lubridate)
+library(pROC)
+library(randomForest)
+```
+
+## Parte 2: Filtrar los datos
+
+```{r, warning=FALSE, message=FALSE}
+
+load("Entregable1.RData")
+
+df <- df %>%
+  filter(event_duration <= 600,
+         tolower(event) != "maintenance")
+```
+
+## Parte 3: Comparativa de consumos
+
+### Explorar los datos
+
+Conviene ver cómo se distribuye `eaux_train_ac` por tipo de evento:
+
+```{r, warning=FALSE, message=FALSE}
+
+ggplot(df, aes(x = event, y = eaux_train_ac)) +
+  geom_boxplot(fill = "lightblue", outlier.shape = NA) +
+  labs(x = "event",
+       y = "eaux_train_ac") +
+  coord_cartesian(ylim = c(0,2))
+```
+
+### Comprobar normalidad
+
+Para decidir qué test estadístico usaremos, empleamos el test de Kolmogorov-Smirnov debido a que el tamaño de la muestra es mayor a 5000.
+
+```{r warning=FALSE, message=FALSE}
+
+lillie.test(df$eaux_train_ac[df$event == "interstation"])
+lillie.test(df$eaux_train_ac[df$event == "stop"])
+
+```
+
+Los datos no siguen una distribución normal, por lo tanto utilizaremos test no paramétricos (Wilcoxon)
+
+### Test de Wilcoxon
+
+```{r warning=FALSE, message=FALSE}
+wilcox.test(eaux_train_ac ~ event, data = df)
+```
+
+Según el test de Wilcoxon (p-value\<\<\<0,05) el consumo de energía difiere significativamente entre los eventos "interstation" y "stop".
+
+Sin embargo, debido a que el tamaño de la muestra es muy grande el test de Wilcoxon test tiende a dar significativo. Es necesario hacer un curva ROC para observar la diferencia bajo este criterio.
+
+### Curva ROC
+
+```{r, warning=FALSE, message=FALSE}
+
+df$event <- factor(df$event,
+                      levels = c("stop", "interstation"))
+
+# Generar curva ROC
+roc_result <- roc(df$event,
+                  df$eaux_train_ac)
+
+# Graficar
+plot(roc_result,
+     legacy.axes = TRUE,
+     main = "Curva ROC",
+     col = "blue",
+     lwd = 2)
+
+
+# Calcular AUC
+auc_value <- auc(roc_result)
+auc_value
+
+```
+
+La curva ROC tiene buena forma y un AUC (area under the curve) de 0,91, esto significa que la variable eaux_train_ac distingue claramente ambos eventos. Por lo tanto, podemos afirmar que hay diferencia en el consumo entre los eventos de "interstations" y "stop"
+
+### Crear columna para la Potencia [kW]
+
+```{r, warning=FALSE, message=FALSE}
+df <- df %>%
+  mutate(potencia_kw = eaux_train_ac * 3600 / event_duration)
+```
+
+Repetiremos los pasos del punto anterior para determinar si existen diferencias significativas de Potencia entre ambos eventos.
+
+### Explorar los datos
+
+```{r, warning=FALSE, message=FALSE}
+
+ggplot(df, aes(x = event, y = potencia_kw)) +
+  geom_boxplot(fill = "lightgreen", outlier.shape = NA) +
+  labs(x = "event",
+       y = "potencia_kw") +
+  coord_cartesian(ylim = c(0,50))
+```
+
+### Comprobar normalidad
+
+```{r, warning=FALSE, message=FALSE}
+
+lillie.test(df$potencia_kw[df$event == "interstation"])
+lillie.test(df$potencia_kw[df$event == "stop"])
+
+```
+
+Los datos no siguen una distribución normal, por lo tanto utilizaremos nuevamente el test de Wilcoxon.
+
+### Test de Wilcoxon
+
+```{r, warning=FALSE, message=FALSE}
+wilcox.test(potencia_kw ~ event, data = df)
+```
+
+Según el test de Wilcoxon (p-value\<\<\<0,05) la potencia promedio (kW) difiere significativamente entre los eventos "interstation" y "stop".
+
+### Curva ROC
+
+```{r, warning=FALSE, message=FALSE}
+
+# Generar curva ROC
+roc_result2 <- roc(df$event,
+                  df$potencia_kw)
+
+# Graficar
+plot(roc_result2,
+     legacy.axes = TRUE,  # Eje X = 1 - Specificity
+     main = "Curva ROC - Capacidad discriminante del consumo",
+     col = "blue",
+     lwd = 2)
+
+# Calcular AUC
+auc_value2 <- auc(roc_result2)
+auc_value2
+```
+
+La curva ROC muestra una forma cercana a la diagonal y un AUC de 0.54, lo que indica que la variable prácticamente no discrimina entre los eventos.
+
+La significancia estadística probablemente se debe al gran tamaño muestral, pero el efecto real es muy pequeño y poco relevante en la práctica.
+
+## Parte 4: Generar un modelo de regresión lineal del consumo
+
+### Filtrar la primera quincena
+
+```{r, warning=FALSE, message=FALSE}
+
+df_quincena <- df %>%
+  filter(day(ymd_hms(date_time)) <= 15)
+
+ultimo_registro <- df_quincena %>%
+  tail(1)
+
+ultimo_registro$date_time
+```
+
+### Seleccionar variables para el modelo
+
+```{r, warning=FALSE, message=FALSE}
+modelo <- lm(eaux_train_ac ~ suma_ton_compresores +
+                                 suma_hvac_ton_compresores +
+                                 suma_hvac_ton_heater +
+                                 suma_ton_comp_cab +
+                                 suma_ton_heater_cab,
+             data = df_quincena)
+
+summary(modelo)
+
+# Calcular R² del modelo
+r2_train <- summary(modelo)$r.squared
+r2_train
+
+# Calcular RMSE del modelo
+rmse_train <- sqrt(mean(modelo$residuals^2))
+rmse_train
+```
+
+## Parte 5: Revisión del modelo de regresión generado
+
+```{r, warning=FALSE, message=FALSE}
+summary_modelo <- summary(modelo)
+```
+
+```{r, warning=FALSE, message=FALSE}
+# R² y R² ajustado
+cat("R²:", summary_modelo$r.squared, "\n")
+cat("R² ajustado:", summary_modelo$adj.r.squared, "\n")
+```
+
+El modelo presenta un R² elevado (0.89) y todas las variables son estadísticamente significativas, indicando que los tiempos de funcionamiento explican gran parte del consumo de auxiliares AC.
+
+Sin embargo, dado que el consumo (`eaux_train_ac`) difiere significativamente entre los eventos `interstation` y `stop`, tiene sentido trabajar con modelos por estratos para capturar las relaciones específicas dentro de cada tipo de evento.
+
+Existen dos opciones para estratificar el modelo:
+
+-   Ajustar modelos separados para cada evento
+
+-   Incluir event como factor en el modelo
+
+Trabajaremos con la segunda opción para contar con un único modelo como lo sugiere la letra del entregable, además, esta elección facilita predicciones y comparaciones globales sin necesidad de duplicar análisis.
+
+Por lo tanto, el modelo será el siguiente:
+
+```{r, warning=FALSE, message=FALSE}
+modelo_interaction <- lm(eaux_train_ac ~ suma_ton_compresores +
+                                         suma_hvac_ton_compresores +
+                                         suma_hvac_ton_heater +
+                                         suma_ton_comp_cab +
+                                         suma_ton_heater_cab +
+                                           event,
+                         data = df_quincena)
+
+summary(modelo_interaction)
+```
+
+### El modelo es explicativo?
+
+Los coeficientes significativos y el R² alto (0,9) indica que las variables explican gran parte de la variabilidad del consumo.
+
+Todas las variables son estadisticamente significativas. Sin embargo, nuevamente es posible que esto se deba al gran tamaño de la muestra.
+
+### Explicar el significado de cada coeficiente de regresión
+
+Todos los coeficientes son positivos, indicando que más tiempo de funcionamiento de cualquier componente incrementa el consumo, siendo los compresores del tren y los calefactores de sala los que más contribuyen.
+
+En cuanto a la variable event: cada vez que el evento es “interstation” en lugar de “stop”, el consumo de energía se espera que aumente \~0.2 kWh, considerando que el resto de variables permanecen constantes.
+
+### Estimar el consumo en KW para cada coeficiente regresión
+
+Podemos estimar la potencia promedio (kW) asociada a cada coeficiente de regresión usando la relación entre energía y potencia:
+
+$$
+\text{Potencia promedio (kW)} = \frac{\text{Energía consumida (kWh)}}{\text{Tiempo de funcionamiento (h)}}
+$$
+
+Como los coeficientes son kWh por segundo, para convertir a kW:
+
+$$
+\text{Potencia (kW)} = \text{Coeficiente de regresión (kWh/s)} \times 3600
+$$
+
+-   `suma_ton_compresores`: 6.478e-03 x 3600 = 23.32 kW
+
+-   `suma_hvac_ton_compresores`: 10.67 kW
+
+-   `suma_hvac_ton_heater`: 15.11 kW
+
+-   `suma_ton_comp_cab`: 3.58 kW
+
+-   `suma_ton_heater_cab`: 3.61 kW
+
+### Dibujar la distribución de los residuos.
+
+```{r, warning=FALSE, message=FALSE}
+
+residuos <- modelo_interaction$residuals
+
+ggplot(data.frame(residuos), aes(x = residuos)) +
+  geom_histogram(aes(y = ..density..), bins = 100, fill = "lightblue", color = "black") +
+  geom_density(color = "red", size = 1) +
+  labs(x = "Residuos",
+       y = "Densidad") +
+  theme_minimal()
+```
+
+Se observa un pico pronunciado entre 0 y -0,2, lo que indica que muchos valores predichos son ligeramente mayores que los reales. Esto puede deberse a relaciones no lineales o a la ausencia de alguna variable relevante en el modelo.
+
+Para intentar mejorar la predicción y reducir este sesgo en los residuos, se incluirá la variable de la unidad del tren "ut" en el modelo, se eliminaran los outliers y se evaluara el impacto de ambas medidas.
+
+### Modelo incluyendo "ut"
+
+```{r, warning=FALSE, message=FALSE}
+
+# Convertir ut en factor
+df_quincena$ut <- factor(df_quincena$ut)
+
+# Modelo con event y ut como variables categóricas
+modelo_interaction_ut <- lm(eaux_train_ac ~ suma_ton_compresores +
+                                               suma_hvac_ton_compresores +
+                                               suma_hvac_ton_heater +
+                                               suma_ton_comp_cab +
+                                               suma_ton_heater_cab +
+                                               event +
+                                               ut,
+                             data = df_quincena)
+
+summary(modelo_interaction_ut)
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+residuos2 <- modelo_interaction_ut$residuals
+
+ggplot(data.frame(residuos2), aes(x = residuos2)) +
+  geom_histogram(aes(y = ..density..), bins = 100, fill = "lightblue", color = "black") +
+  geom_density(color = "red", size = 1) +
+  labs(x = "Residuos",
+       y = "Densidad") +
+  theme_minimal()
+```
+
+### Modelo quitando outliers
+
+```{r, warning=FALSE, message=FALSE}
+# Calcular Q1, Q3 y rango intercuartílico
+Q1 <- quantile(residuos, 0.25)
+Q3 <- quantile(residuos, 0.75)
+IQR_value <- Q3 - Q1
+
+# Definir límites para identificar outliers en residuos
+lower <- Q1 - 3 * IQR_value
+upper <- Q3 + 3 * IQR_value
+
+# Crear una columna que indique si es outlier
+df_quincena$outlier <- residuos < lower | residuos > upper
+
+# Filtrar solo los outliers
+df_outliers <- df_quincena[df_quincena$outlier, ]
+
+# Ver cuántos outliers hay
+nrow(df_outliers)
+
+df_quincena_no_outliers <- df_quincena[!df_quincena$outlier, ]
+```
+
+```{r, warning=FALSE, message=FALSE}
+modelo_no_outliers <- lm(eaux_train_ac ~ suma_ton_compresores +
+                                         suma_hvac_ton_compresores +
+                                         suma_hvac_ton_heater +
+                                         suma_ton_comp_cab +
+                                         suma_ton_heater_cab +
+                                         event,
+                          data = df_quincena_no_outliers)
+
+summary(modelo_no_outliers)
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+residuos3 <- modelo_no_outliers$residuals
+
+ggplot(data.frame(residuos3), aes(x = residuos3)) +
+  geom_histogram(aes(y = ..density..), bins = 100, fill = "lightblue", color = "black") +
+  geom_density(color = "red", size = 1) +
+  labs(x = "Residuos",
+       y = "Densidad") +
+  theme_minimal()
+```
+
+### Modelo incluyendo "ut" y quitando outliers
+
+```{r, warning=FALSE, message=FALSE}
+# Modelo con event y ut como variables categóricas
+modelo_ut_no_out <- lm(eaux_train_ac ~ suma_ton_compresores +
+                                               suma_hvac_ton_compresores +
+                                               suma_hvac_ton_heater +
+                                               suma_ton_comp_cab +
+                                               suma_ton_heater_cab +
+                                               event +
+                                               ut,
+                             data = df_quincena_no_outliers)
+
+summary(modelo_ut_no_out)
+```
+
+```{r, warning=FALSE, message=FALSE}
+residuos4 <- modelo_ut_no_out$residuals
+
+ggplot(data.frame(residuos4), aes(x = residuos4)) +
+  geom_histogram(aes(y = ..density..), bins = 100, fill = "lightblue", color = "black") +
+  geom_density(color = "red", size = 1) +
+  labs(x = "Residuos",
+       y = "Densidad") +
+  theme_minimal()
+```
+
+Observamos que luego de quitar los outliers e incluir la variable "ut" la grafica de las distribuciones se asemeja más a una distribución normal. Además el valor de R² ha aumentado hasta 0.92.
+
+Se observa en la evolución de los graficos como tanto los valores atípicos como la variable ut eran responsables de la anomalía en la gráfica original.
+
+## Parte 6: Validar el modelo de regresión
+
+Para esta parte utilizaremos el modelo de la **parte 4**, antes de quitar los outliers e incluir las variables "event" y "ut".
+
+```{r, warning=FALSE, message=FALSE}
+
+df_segunda_quincena <- df %>%
+  filter(date_time >= as.POSIXct("2019-09-16"))
+
+# Convertir ut en factor
+df_segunda_quincena$ut <- factor(df_segunda_quincena$ut)
+
+predicciones <- predict(modelo, newdata = df_segunda_quincena)
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+# Crear dataframe de comparación
+comparacion <- data.frame(
+  Real = df_segunda_quincena$eaux_train_ac,
+  Predicho = predicciones
+)
+
+# Calcular R² de validación
+R2_test <- cor(comparacion$Real, comparacion$Predicho)^2
+R2_test
+r2_train
+
+# Calcular RMSE
+RMSE <- sqrt(mean((comparacion$Real - comparacion$Predicho)^2))
+RMSE
+rmse_train
+```
+
+Usando RMSE como métrica de evaluación, podemos decir que el modelo generaliza bien.
+
+El RMSE en entrenamiento es 0,244 y en validación es 0,240. La diferencia entre ambos errores es mínima, lo que indica que el modelo mantiene un desempeño consistente y no está sobreajustado.
+
+## Parte 7: Generar un modelo predictivo más complejo
+
+### Random Forest
+
+```{r, warning=FALSE, message=FALSE}
+set.seed(123)
+
+rf_model <- randomForest(eaux_train_ac ~ suma_ton_compresores +
+                                           suma_hvac_ton_compresores +
+                                           suma_hvac_ton_heater +
+                                           suma_ton_comp_cab +
+                                           suma_ton_heater_cab,
+                         data = df_quincena,
+                         ntree = 150,       # número de árboles
+                         mtry = 3,          
+                         importance = TRUE) # para obtener importancia de variables
+
+rf_model
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+# Predicciones en entrenamiento
+pred_train_rf <- predict(rf_model, df_quincena)
+
+# RMSE
+rmse_train_rf <- sqrt(mean((df_quincena$eaux_train_ac - pred_train_rf)^2))
+rmse_train_rf
+
+```
+
+```{r, warning=FALSE, message=FALSE}
+#Predicciones en test
+pred_test_rf <- predict(rf_model, newdata = df_segunda_quincena)
+
+#RMSE
+rmse_test_rf <- sqrt(mean((df_segunda_quincena$eaux_train_ac - pred_test_rf)^2))
+rmse_test_rf
+
+```
+
+### Compración del RMSE
+
+```{r, warning=FALSE, message=FALSE}
+# Crear tabla comparativa
+tabla_rmse <- data.frame(
+  Modelo = c("Regresión Lineal", "Random Forest"),
+  RMSE_Train = c(rmse_train, rmse_train_rf),
+  RMSE_Test = c(RMSE, rmse_test_rf)
+)
+
+# Mostrar tabla
+print(tabla_rmse)
+```
+
+El Random Forest reduce el RMSE tanto en entrenamiento como en test, lo que indica que predice el consumo con mayor precisión que el modelo lineal.
+
+La diferencia ligeramente mayor entre RMSE de train y test respecto al modelo lineal indica que el Random Forest es más flexible y captura relaciones complejas, aunque sigue generalizando bien sin sobreajuste grave.
+
+### Capacidad predictiva
+
+Con el Random Forest se mejora la capacidad predictiva del consumo de auxiliares respecto al modelo lineal. Esto se debe a que este modelo captura relaciones no lineales e interacciones entre variables que el modelo lineal no puede modelar.
+
+### Explicabilidad de las variables
+
+```{r, warning=FALSE, message=FALSE}
+
+# Importancia de las variables
+imp <- importance(rf_model)
+print(imp)
+
+# Graficar
+varImpPlot(rf_model,
+           type = 1,         
+           main = "Importancia de variables - Random Forest",
+           col = "steelblue")     
+```
+
+En el modelo lineal, cada coeficiente tiene interpretación directa: indica cuánto cambia el consumo promedio por unidad de cada predictor.
+
+En el Random Forest, la interpretabilidad disminuye:
+
+-   No hay coeficientes directos.
+
+-   Solo se puede evaluar la importancia relativa de cada variable pero no el efecto exacto en kWh. (ver gr{afica superior)
+
+Es decir, ganamos precisión, pero perdemos claridad sobre cómo cada variable impacta el consumo.
+
+### Conclusión
+
+La elección del modelo depende de que se pretende obtener de él:
+
+Si el objetivo es explicar cómo cada variable impacta el consumo, usaría modelo lineal.
+
+Si el objetivo es predecir con mayor precisión el consumo, usaría Random Forest, aceptando que la interpretación de las variables será más limitada. Como este parece ser el objetivo de este trabajo me quedaria con este último.
